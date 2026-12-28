@@ -1,1 +1,1 @@
-- [NEW] TBD
+- [FIX] `GitHub source` and `GitLab source` links can include userinfo embedded in the Git remote URL
