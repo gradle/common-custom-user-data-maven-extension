@@ -1,5 +1,6 @@
 package com.gradle;
 
+import com.gradle.CustomBuildScanEnhancements.SuspensionDetection;
 import com.gradle.develocity.agent.maven.adapters.BuildResultAdapter;
 import com.gradle.develocity.agent.maven.adapters.BuildScanApiAdapter;
 import org.junit.jupiter.api.Test;
@@ -16,7 +17,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-import static com.gradle.SuspensionDetection.THREAD_NAME;
+import static com.gradle.CustomBuildScanEnhancements.SuspensionDetection.THREAD_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,13 +27,14 @@ public class SuspensionDetectionTest {
     // Short enough that scheduled samples arrive quickly
     private static final long INTERVAL_MILLIS = 10;
     private static final long THRESHOLD = 10 * INTERVAL_MILLIS;
+    private static final long MAX_SAMPLES = 1_000_000;
     private static final long AWAIT_SECONDS = 5;
 
     @Test
     public void addsNothingWhenTheBuildWasNotSuspended() throws Exception {
         RecordingBuildScan buildScan = new RecordingBuildScan();
         StepClock clock = new StepClock();
-        SuspensionDetection.apply(buildScan.adapter, clock, INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, clock, INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
 
         // The clock moves further than the threshold in total, so only the periodic samples keep the suspended time at zero
         for (int i = 0; i < 15; i++) {
@@ -48,7 +50,7 @@ public class SuspensionDetectionTest {
     public void tagsTheBuildAndRecordsSuspendedTime() throws Exception {
         RecordingBuildScan buildScan = new RecordingBuildScan();
         StepClock clock = new StepClock();
-        SuspensionDetection.apply(buildScan.adapter, clock, INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, clock, INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
 
         for (int i = 0; i < 3; i++) {
             clock.advanceAndAwaitSample(INTERVAL_MILLIS);
@@ -68,7 +70,7 @@ public class SuspensionDetectionTest {
         long interval = TimeUnit.HOURS.toMillis(1);
         RecordingBuildScan buildScan = new RecordingBuildScan();
         StepClock clock = new StepClock();
-        SuspensionDetection.apply(buildScan.adapter, clock, interval, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, clock, interval, THRESHOLD, MAX_SAMPLES);
 
         clock.time.addAndGet(interval + 30_000);
         buildScan.finish();
@@ -80,7 +82,7 @@ public class SuspensionDetectionTest {
     @Test
     public void registersOneBuildFinishedCallback() {
         RecordingBuildScan buildScan = new RecordingBuildScan();
-        SuspensionDetection.apply(buildScan.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
 
         assertEquals(1, buildScan.finished.size());
 
@@ -91,7 +93,7 @@ public class SuspensionDetectionTest {
     public void samplesOnADaemonThreadThatEndsWithTheBuild() throws Exception {
         Set<Thread> before = samplerThreads();
         RecordingBuildScan buildScan = new RecordingBuildScan();
-        SuspensionDetection.apply(buildScan.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         Thread sampler = onlyNewThread(before);
 
         assertTrue(sampler.isDaemon());
@@ -107,7 +109,7 @@ public class SuspensionDetectionTest {
         long interval = TimeUnit.HOURS.toMillis(1);
         RecordingBuildScan buildScan = new RecordingBuildScan();
         StepClock clock = new StepClock();
-        SuspensionDetection.apply(buildScan.adapter, clock, interval, THRESHOLD);
+        SuspensionDetection.apply(buildScan.adapter, clock, interval, THRESHOLD, MAX_SAMPLES);
 
         clock.time.addAndGet(interval + 30_000);
         buildScan.finish((BuildResultAdapter) () -> Collections.singletonList(new RuntimeException("boom")));
@@ -119,11 +121,11 @@ public class SuspensionDetectionTest {
     @Test
     public void nextBuildStopsTheSamplerOfABuildThatNeverFinished() throws Exception {
         Set<Thread> before = samplerThreads();
-        SuspensionDetection.apply(new RecordingBuildScan().adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(new RecordingBuildScan().adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         Thread leftover = onlyNewThread(before);
 
         RecordingBuildScan next = new RecordingBuildScan();
-        SuspensionDetection.apply(next.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(next.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         leftover.join(TimeUnit.SECONDS.toMillis(AWAIT_SECONDS));
 
         assertFalse(leftover.isAlive());
@@ -134,19 +136,40 @@ public class SuspensionDetectionTest {
     @Test
     public void lateFinishOfAnEarlierBuildLetsTheNextBuildStopTheCurrentSampler() throws Exception {
         RecordingBuildScan earlier = new RecordingBuildScan();
-        SuspensionDetection.apply(earlier.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(earlier.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         Set<Thread> before = samplerThreads();
-        SuspensionDetection.apply(new RecordingBuildScan().adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(new RecordingBuildScan().adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         Thread unfinished = onlyNewThread(before);
         earlier.finish();
 
         RecordingBuildScan next = new RecordingBuildScan();
-        SuspensionDetection.apply(next.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD);
+        SuspensionDetection.apply(next.adapter, new StepClock(), INTERVAL_MILLIS, THRESHOLD, MAX_SAMPLES);
         unfinished.join(TimeUnit.SECONDS.toMillis(AWAIT_SECONDS));
 
         assertFalse(unfinished.isAlive());
 
         next.finish();
+    }
+
+    @Test
+    public void stopsSamplingAtTheLimitAndKeepsTheSuspendedTimeUntilThen() throws Exception {
+        Set<Thread> before = samplerThreads();
+        RecordingBuildScan buildScan = new RecordingBuildScan();
+        StepClock clock = new StepClock();
+        long interval = 500;
+        SuspensionDetection.apply(buildScan.adapter, clock, interval, THRESHOLD, 1);
+        Thread sampler = onlyNewThread(before);
+        clock.time.addAndGet(interval + 60_000);
+        sampler.join(TimeUnit.SECONDS.toMillis(AWAIT_SECONDS));
+
+        assertFalse(sampler.isAlive());
+
+        // The build goes on for an hour without a sampler
+        clock.time.addAndGet(TimeUnit.HOURS.toMillis(1));
+        buildScan.finish();
+
+        assertEquals(Collections.singletonList("Suspended"), buildScan.tags);
+        assertEquals(Collections.singletonList("Suspended time (ms)=60000"), buildScan.values);
     }
 
     private static Set<Thread> samplerThreads() {

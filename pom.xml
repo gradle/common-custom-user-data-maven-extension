@@ -118,6 +118,13 @@
                         <it.maven.home>${maven.home}</it.maven.home>
                         <it.extension.jar>${project.build.directory}/${project.build.finalName}.jar</it.extension.jar>
                     </systemPropertyVariables>
+                    <properties>
+                        <configurationParameters>
+                            junit.jupiter.execution.parallel.enabled=true
+                            junit.jupiter.execution.parallel.config.strategy=fixed
+                            junit.jupiter.execution.parallel.config.fixed.parallelism=3
+                        </configurationParameters>
+                    </properties>
                 </configuration>
                 <executions>
                     <execution>

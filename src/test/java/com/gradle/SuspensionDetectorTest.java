@@ -1,5 +1,6 @@
 package com.gradle;
 
+import com.gradle.CustomBuildScanEnhancements.SuspensionDetector;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -7,8 +8,8 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static com.gradle.SuspensionDetection.SAMPLE_INTERVAL_MILLIS;
-import static com.gradle.SuspensionDetection.THRESHOLD_MILLIS;
+import static com.gradle.CustomBuildScanEnhancements.SuspensionDetection.SAMPLE_INTERVAL_MILLIS;
+import static com.gradle.CustomBuildScanEnhancements.SuspensionDetection.THRESHOLD_MILLIS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class SuspensionDetectorTest {

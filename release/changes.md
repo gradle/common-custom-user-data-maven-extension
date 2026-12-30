@@ -1,1 +1,1 @@
-- [NEW] Capture the `Suspended` tag and the `Suspended time (ms)` value for builds suspended for 10 seconds or more, for example while the machine slept
+- [NEW] Capture the `Suspended` tag and the `Suspended time (ms)` value for local builds suspended for 10 seconds or more, for example while the machine slept. Set `develocity.suspensionDetection.enabled` or `DEVELOCITY_SUSPENSIONDETECTION_ENABLED` to `false` to turn it off

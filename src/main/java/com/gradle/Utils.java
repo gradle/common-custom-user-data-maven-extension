@@ -15,6 +15,7 @@ import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -42,6 +43,15 @@ final class Utils {
 
     static Optional<String> sysProperty(String name) {
         return Optional.ofNullable(System.getProperty(name));
+    }
+
+    static Optional<String> sysPropertyOrEnvVariable(String sysPropertyName) {
+        Optional<String> sysProperty = sysProperty(sysPropertyName);
+        return sysProperty.isPresent() ? sysProperty : envVariable(toEnvVarName(sysPropertyName));
+    }
+
+    private static String toEnvVarName(String sysPropertyName) {
+        return sysPropertyName.toUpperCase(Locale.ROOT).replace('.', '_');
     }
 
     static Optional<Boolean> booleanSysProperty(String name) {

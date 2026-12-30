@@ -12,8 +12,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,6 +36,7 @@ import static com.gradle.CiUtils.isHudson;
 import static com.gradle.CiUtils.isJenkins;
 import static com.gradle.CiUtils.isTeamCity;
 import static com.gradle.CiUtils.isTravis;
+import static com.gradle.CommonCustomUserDataDevelocityLogger.LOGGER;
 import static com.gradle.Utils.appendIfMissing;
 import static com.gradle.Utils.envVariable;
 import static com.gradle.Utils.execAndCheckSuccess;
@@ -41,6 +46,7 @@ import static com.gradle.Utils.projectProperty;
 import static com.gradle.Utils.readPropertiesFile;
 import static com.gradle.Utils.redactUserInfo;
 import static com.gradle.Utils.sysProperty;
+import static com.gradle.Utils.sysPropertyOrEnvVariable;
 import static com.gradle.Utils.toWebRepoUri;
 import static com.gradle.Utils.urlEncode;
 
@@ -55,6 +61,7 @@ final class CustomBuildScanEnhancements {
     private static final String SYSTEM_PROP_IDEA_SYNC_ACTIVE = "idea.sync.active";
     private static final String ENV_VAR_VSCODE_PID = "VSCODE_PID";
     private static final String ENV_VAR_VSCODE_INJECTION = "VSCODE_INJECTION";
+    private static final String SUSPENSION_DETECTION_ENABLED = "develocity.suspensionDetection.enabled";
 
     private final BuildScanApiAdapter buildScan;
     private final MavenSession mavenSession;
@@ -72,6 +79,7 @@ final class CustomBuildScanEnhancements {
         captureGitMetadata();
         captureSkipTestsFlags();
         captureAgentMetadata();
+        captureSuspendedTime();
     }
 
     private void captureOs() {
@@ -557,6 +565,19 @@ final class CustomBuildScanEnhancements {
         }
     }
 
+    private void captureSuspendedTime() {
+        if (!isCi() && isSuspensionDetectionEnabled()) {
+            SuspensionDetection.apply(buildScan);
+        }
+    }
+
+    private static boolean isSuspensionDetectionEnabled() {
+        // Only the value false turns the detection off
+        return sysPropertyOrEnvVariable(SUSPENSION_DETECTION_ENABLED)
+            .map(value -> !"false".equalsIgnoreCase(value))
+            .orElse(true);
+    }
+
     private static void addCustomValueAndSearchLink(BuildScanApiAdapter buildScan, String name, String value) {
         addCustomValueAndSearchLink(buildScan, name, name, value);
     }
@@ -585,6 +606,134 @@ final class CustomBuildScanEnhancements {
             String url = appendIfMissing(server, "/") + "scans?" + searchParams + "#selection.buildScanB=" + urlEncode("{SCAN_ID}");
             buildScan.link(linkLabel + " build scans", url);
         }
+    }
+
+    static final class SuspensionDetection {
+
+        static final long SAMPLE_INTERVAL_MILLIS = 1_000;
+        // Below this, a late sample can come from a busy machine or a long GC pause rather than from a suspended one
+        static final long THRESHOLD_MILLIS = 10_000;
+        // A build that never calls buildFinished can leave a sampler running that no later build stops.
+        // The limit ends that sampler after 2 hours. Samples do not run while the machine sleeps, so sleep does not count.
+        static final long MAX_SAMPLES = TimeUnit.HOURS.toMillis(2) / SAMPLE_INTERVAL_MILLIS;
+
+        static final String THREAD_NAME = "Common Custom User Data suspension detector";
+
+        private static Sampler sampler;
+
+        private SuspensionDetection() {
+        }
+
+        static void apply(BuildScanApiAdapter buildScan) {
+            apply(buildScan, System::currentTimeMillis, SAMPLE_INTERVAL_MILLIS, THRESHOLD_MILLIS, MAX_SAMPLES);
+        }
+
+        static void apply(BuildScanApiAdapter buildScan, LongSupplier wallClockMillis, long intervalMillis, long thresholdMillis, long maxSamples) {
+            Sampler started = startSampling(wallClockMillis, intervalMillis, thresholdMillis, maxSamples);
+            buildScan.buildFinished(result -> {
+                long suspendedMillis = stopSampling(started);
+                if (suspendedMillis > 0) {
+                    LOGGER.debug("The build process was suspended for {} ms", suspendedMillis);
+                    buildScan.tag("Suspended");
+                    buildScan.value("Suspended time (ms)", Long.toString(suspendedMillis));
+                }
+            });
+        }
+
+        // The Develocity extension skips buildFinished when Build Scan capture is disabled,
+        // so the next build in a reused JVM such as an mvnd daemon stops the sampler instead
+        private static synchronized Sampler startSampling(LongSupplier wallClockMillis, long intervalMillis, long thresholdMillis, long maxSamples) {
+            if (sampler != null) {
+                sampler.stop();
+            }
+            sampler = new Sampler(wallClockMillis, intervalMillis, thresholdMillis, maxSamples);
+            return sampler;
+        }
+
+        private static synchronized long stopSampling(Sampler finished) {
+            if (sampler == finished) {
+                sampler = null;
+            }
+            return finished.stop();
+        }
+
+        private static final class Sampler {
+
+            private final SuspensionDetector detector;
+            private final long maxSamples;
+            private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                Thread thread = new Thread(runnable, THREAD_NAME);
+                thread.setDaemon(true);
+                return thread;
+            });
+
+            // Only the sampler thread uses this field
+            private long samples;
+            private volatile boolean expired;
+
+            private Sampler(LongSupplier wallClockMillis, long intervalMillis, long thresholdMillis, long maxSamples) {
+                this.maxSamples = maxSamples;
+                detector = new SuspensionDetector(wallClockMillis, intervalMillis, thresholdMillis);
+                executor.scheduleWithFixedDelay(this::sample, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+            }
+
+            private void sample() {
+                detector.sample();
+                samples++;
+                if (samples >= maxSamples) {
+                    expired = true;
+                    executor.shutdown();
+                }
+            }
+
+            private long stop() {
+                executor.shutdownNow();
+                // A last sample includes a suspension that ended after the previous sample.
+                // After the limit, it would count all the time since the previous sample as suspended.
+                if (!expired) {
+                    detector.sample();
+                }
+                return detector.getSuspendedMillis();
+            }
+
+        }
+
+    }
+
+    /**
+     * Counts the wall-clock time beyond the sample interval as suspended once it reaches the threshold.
+     * The detector uses the wall clock because {@link System#nanoTime()} does not advance while macOS and Linux machines sleep.
+     * It also counts a forward jump of the wall clock by at least the threshold as suspended time.
+     */
+    static final class SuspensionDetector {
+
+        private final LongSupplier wallClockMillis;
+        private final long intervalMillis;
+        private final long thresholdMillis;
+
+        private long lastSampleMillis;
+        private long suspendedMillis;
+
+        SuspensionDetector(LongSupplier wallClockMillis, long intervalMillis, long thresholdMillis) {
+            this.wallClockMillis = wallClockMillis;
+            this.intervalMillis = intervalMillis;
+            this.thresholdMillis = thresholdMillis;
+            this.lastSampleMillis = wallClockMillis.getAsLong();
+        }
+
+        synchronized void sample() {
+            long now = wallClockMillis.getAsLong();
+            long delay = now - lastSampleMillis - intervalMillis;
+            if (delay >= thresholdMillis) {
+                suspendedMillis += delay;
+            }
+            lastSampleMillis = now;
+        }
+
+        synchronized long getSuspendedMillis() {
+            return suspendedMillis;
+        }
+
     }
 
 }

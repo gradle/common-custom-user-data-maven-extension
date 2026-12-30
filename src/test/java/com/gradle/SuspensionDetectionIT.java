@@ -1,16 +1,22 @@
 package com.gradle;
 
+import com.gradle.CustomBuildScanEnhancements.SuspensionDetection;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
@@ -22,16 +28,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 // SIGSTOP freezes the Maven JVM the way a sleeping laptop does: every thread stops, and the wall clock keeps running
 @EnabledOnOs({OS.LINUX, OS.MAC})
+@Execution(ExecutionMode.CONCURRENT)
 public class SuspensionDetectionIT {
 
     private static final Pattern SUSPENDED_LINE = Pattern.compile("The build process was suspended for (\\d+) ms");
     // Longer than the detection threshold plus one sample interval, so the delay always counts
     private static final long SUSPEND_MILLIS = 13_000;
+    // Holds every environment variable that CiUtils.isCi reads, so keep the two in step
+    private static final List<String> CI_VARIABLES = Arrays.asList(
+        "CI", "JENKINS_URL", "HUDSON_URL", "TEAMCITY_VERSION", "CIRCLE_BUILD_URL", "bamboo_resultsUrl", "GITHUB_ACTIONS",
+        "GITLAB_CI", "TRAVIS_JOB_ID", "BITRISE_BUILD_URL", "GO_SERVER_URL", "TF_BUILD", "BUILDKITE");
 
     @TempDir
     Path projectDir;
 
     private Path signals;
+    private ProcessBuilder maven;
 
     @BeforeEach
     public void createProject() throws IOException {
@@ -89,10 +101,61 @@ public class SuspensionDetectionIT {
             ""));
     }
 
+    @BeforeEach
+    public void prepareLocalBuild() {
+        Path mvn = Paths.get(System.getProperty("it.maven.home"), "bin", "mvn");
+        maven = new ProcessBuilder(new ArrayList<>(Arrays.asList(mvn.toString(), "-B", "-X",
+            "-Dmaven.ext.class.path=" + System.getProperty("it.extension.jar"),
+            "validate")))
+            .directory(projectDir.toFile())
+            .redirectErrorStream(true)
+            .redirectOutput(projectDir.resolve("build.log").toFile());
+        // On CI, the environment of the test process includes CI variables
+        maven.environment().keySet().removeAll(CI_VARIABLES);
+        maven.environment().remove("DEVELOCITY_SUSPENSIONDETECTION_ENABLED");
+    }
+
     @Test
     public void reportsTheSuspendedTime() throws Exception {
-        String output = runSuspended();
+        assertSuspended(runSuspended());
+    }
 
+    @Test
+    public void reportsNothingWhenTheBuildWasNotSuspended() throws Exception {
+        Files.createFile(signals.resolve("release"));
+
+        assertNotSuspended(awaitMaven(maven.start()));
+    }
+
+    @Test
+    public void reportsNothingOnCi() throws Exception {
+        maven.environment().put("CI", "true");
+
+        assertNotSuspended(runSuspended());
+    }
+
+    @Test
+    public void reportsNothingWhenTurnedOffBySystemProperty() throws Exception {
+        maven.command().add("-Ddevelocity.suspensionDetection.enabled=false");
+
+        assertNotSuspended(runSuspended());
+    }
+
+    @Test
+    public void reportsNothingWhenTurnedOffByEnvironmentVariable() throws Exception {
+        maven.environment().put("DEVELOCITY_SUSPENSIONDETECTION_ENABLED", "false");
+
+        assertNotSuspended(runSuspended());
+    }
+
+    @Test
+    public void reportsTheSuspendedTimeWhenTheSwitchHasAValueOtherThanFalse() throws Exception {
+        maven.command().add("-Ddevelocity.suspensionDetection.enabled=no");
+
+        assertSuspended(runSuspended());
+    }
+
+    private static void assertSuspended(String output) {
         Matcher matcher = SUSPENDED_LINE.matcher(output);
         assertTrue(matcher.find(), output);
         long suspendedMillis = Long.parseLong(matcher.group(1));
@@ -101,21 +164,15 @@ public class SuspensionDetectionIT {
         assertFalse(matcher.find(), "reported more than once: " + output);
     }
 
-    @Test
-    public void reportsNothingWhenTheBuildWasNotSuspended() throws Exception {
-        Files.createFile(signals.resolve("release"));
-
-        Process maven = startMaven();
-        String output = awaitMaven(maven);
-
+    private static void assertNotSuspended(String output) {
         assertFalse(SUSPENDED_LINE.matcher(output).find(), output);
     }
 
     private String runSuspended() throws Exception {
-        Process maven = startMaven();
-        awaitStarted(maven);
+        Process build = maven.start();
+        awaitStarted(build);
         // bin/mvn execs the JVM, so this pid is the JVM running the build
-        String pid = Long.toString(maven.pid());
+        String pid = Long.toString(build.pid());
 
         signal("-STOP", pid);
         try {
@@ -125,18 +182,7 @@ public class SuspensionDetectionIT {
         }
 
         Files.createFile(signals.resolve("release"));
-        return awaitMaven(maven);
-    }
-
-    private Process startMaven() throws IOException {
-        Path mvn = Paths.get(System.getProperty("it.maven.home"), "bin", "mvn");
-        return new ProcessBuilder(mvn.toString(), "-B", "-X",
-            "-Dmaven.ext.class.path=" + System.getProperty("it.extension.jar"),
-            "validate")
-            .directory(projectDir.toFile())
-            .redirectErrorStream(true)
-            .redirectOutput(projectDir.resolve("build.log").toFile())
-            .start();
+        return awaitMaven(build);
     }
 
     private void awaitStarted(Process maven) throws Exception {
